@@ -15,36 +15,36 @@ from scraper_common import DATE_FILTER, parse_date_filter
 ROOT = Path(__file__).resolve().parent
 
 PLATFORMS = [
-    # {
-    #     "platform_no": 1,
-    #     "platform_name": "大唐电子商务平台",
-    #     "script": ROOT / "1_2scripts" / "scrape_fzb_0506.py",
-    # },
+    {
+        "platform_no": 1,
+        "platform_name": "大唐电子商务平台",
+        "script": ROOT / "1_2scripts" / "scrape_fzb_0506.py",
+    },
     {
         "platform_no": 2,
         "platform_name": "黔招云平台",
         "script": ROOT / "1_2scripts" / "scrape_gzny_0506.py",
     },
-    # {
-    #     "platform_no": 3,
-    #     "platform_name": "国家电投平台项目",
-    #     "script": ROOT / "3国家电投平台项目" / "scraper.py",
-    # },
-    # {
-    #     "platform_no": 4,
-    #     "platform_name": "陕投电子招标平台",
-    #     "script": ROOT / "4陕投电子招标平台" / "scraper.py",
-    # },
-    # {
-    #     "platform_no": 5,
-    #     "platform_name": "铁建汇平台",
-    #     "script": ROOT / "5铁建汇平台" / "scraper.py",
-    # },
-    # {
-    #     "platform_no": 6,
-    #     "platform_name": "冀中能源平台",
-    #     "script": ROOT / "6冀中能源平台" / "scraper.py",
-    # },
+    {
+        "platform_no": 3,
+        "platform_name": "国家电投平台项目",
+        "script": ROOT / "3国家电投平台项目" / "scraper.py",
+    },
+    {
+        "platform_no": 4,
+        "platform_name": "陕投电子招标平台",
+        "script": ROOT / "4陕投电子招标平台" / "scraper.py",
+    },
+    {
+        "platform_no": 5,
+        "platform_name": "铁建汇平台",
+        "script": ROOT / "5铁建汇平台" / "scraper.py",
+    },
+    {
+        "platform_no": 6,
+        "platform_name": "冀中能源平台",
+        "script": ROOT / "6冀中能源平台" / "scraper.py",
+    },
     {
         "platform_no": 7,
         "platform_name": "中国有色平台项目",

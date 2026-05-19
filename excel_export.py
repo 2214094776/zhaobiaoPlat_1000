@@ -258,6 +258,11 @@ def build_material_headers(items: list[dict]) -> list[str]:
     return headers
 
 
+def build_compact_material_headers() -> list[str]:
+    """Use compact material columns for platforms with many synonym headers."""
+    return ["物资序号", "物资名称", "型号规格", "数量", "单位", "备注"]
+
+
 def normalize_material_export_header(header: str) -> str:
     h = str(header).strip().replace(" ", "")
     if h in {"序号", "序", "编号", "物资序号", "行号"}:
@@ -277,14 +282,16 @@ def classify_material_header(header: str) -> str:
         return "material_name"
     if any(key in h for key in [
         "规格", "型号", "所属设备", "材质", "商标", "主要技术要求",
-        "制作材料", "介质条件", "所属部门",
+        "制作材料", "介质条件", "所属部门", "技术要求", "标准等级",
+        "推荐品牌", "品牌", "厂家", "推荐制造商", "制造商",
+        "原主机厂家", "原设备制造商", "产品净重",
     ]):
         return "spec"
     if any(key in h for key in ["数量", "预估数量", "需求数量", "拟定量"]):
         return "quantity"
     if h in {"单位", "计量单位"}:
         return "unit"
-    if h in {"备注", "备注说明"}:
+    if h in {"备注", "备注说明", "其他要求"}:
         return "remark"
     return "extra_fields"
 
@@ -308,6 +315,38 @@ def get_material_value(item: dict, header: str) -> str:
     }
     field = fallback_map.get(header)
     return item.get(field, "") if field else ""
+
+
+def get_compact_material_value(item: dict, header: str) -> str:
+    if header == "物资序号":
+        return item.get("material_seq", "") or get_raw_material_seq(item)
+    fallback_map = {
+        "物资名称": "material_name",
+        "型号规格": "spec",
+        "数量": "quantity",
+        "单位": "unit",
+        "备注": "remark",
+    }
+    field = fallback_map.get(header)
+    if not field:
+        return ""
+    value = str(item.get(field, "") or "").strip()
+    if value:
+        return value
+
+    target_bucket = {
+        "物资名称": "material_name",
+        "型号规格": "spec",
+        "数量": "quantity",
+        "单位": "unit",
+        "备注": "remark",
+    }.get(header)
+    values = []
+    for raw_header, raw_value in (item.get("material_fields") or {}).items():
+        text = str(raw_value or "").strip()
+        if text and classify_material_header(raw_header) == target_bucket and text not in values:
+            values.append(text)
+    return "；".join(values)
 
 
 def get_platform4_fields(item: dict) -> dict:
@@ -468,6 +507,13 @@ def export_summary_excel(rows: Iterable[dict],
             headers = PLATFORM4_HEADERS
         elif platform_no == 5:
             headers = PLATFORM5_HEADERS
+        elif platform_no == 7:
+            material_headers = build_compact_material_headers()
+            headers = (
+                [header for _, header in PROJECT_HEADERS]
+                + material_headers
+                + [DETAIL_URL_HEADER[1]]
+            )
         else:
             material_headers = build_material_headers(items)
             headers = (
@@ -496,6 +542,12 @@ def export_summary_excel(rows: Iterable[dict],
             elif platform_no == 5:
                 platform5_fields = get_platform5_fields(item)
                 values = [platform5_fields.get(header, "") for header in headers]
+            elif platform_no == 7:
+                values = (
+                    [item[field] for field, _ in PROJECT_HEADERS]
+                    + [get_compact_material_value(item, header) for header in material_headers]
+                    + [item[DETAIL_URL_HEADER[0]]]
+                )
             else:
                 values = (
                     [item[field] for field, _ in PROJECT_HEADERS]

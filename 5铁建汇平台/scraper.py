@@ -4,12 +4,12 @@ from __future__ import annotations
 import re
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import requests
 import urllib3
-from openpyxl import load_workbook
 from selenium.webdriver.common.by import By
 try:
     from docx import Document
@@ -22,17 +22,10 @@ if str(ROOT) not in sys.path:
 
 from scraper_common import (  # noqa: E402
     DATE_FILTER,
-    build_rows,
     build_raw_audit_record,
-    click_first,
-    click_next_page,
     close_driver,
-    collect_links_with_dates,
-    collect_projects_from_body,
     create_driver,
-    date_in_range,
     filter_material_projects,
-    has_confirmed_material_detail,
     normalize_date,
     parse_date_filter,
     safe_text,
@@ -60,29 +53,14 @@ def configure_date_filter(start_date=None):
 
 
 def open_announcement_list(driver) -> None:
-    driver.get(HOME_URL)
+    driver.get(INQUIRY_URL)
     wait_ready(driver)
-    clicked = click_first(
-        driver,
-        [
-            "//*[contains(normalize-space(.), '询价公告')]/ancestor::*[self::div or self::li or self::section][1]//*[contains(normalize-space(.), '更多')]",
-            "//a[contains(normalize-space(.), '更多') and contains(@href, '004003')]",
-            "//a[contains(normalize-space(.), '询价公告')]",
-            "//a[contains(@href, '004003')]",
-        ],
-        "进入询价公告更多页",
-        timeout=8,
-    )
-    if not clicked or "004003" not in driver.current_url:
-        print("[WARN] 点击询价公告失败或未进入列表，直接访问询价公告列表页")
-        driver.get(INQUIRY_URL)
-        wait_ready(driver)
 
 
 def collect_projects(driver) -> list[dict]:
-    projects = collect_raw_projects(driver)
+    raw_projects = collect_raw_projects(driver)
     return filter_material_projects(
-        projects,
+        raw_projects,
         date_filter=CURRENT_DATE_FILTER,
         platform_name=PLATFORM_NAME,
     )
@@ -90,49 +68,81 @@ def collect_projects(driver) -> list[dict]:
 
 def collect_raw_projects(driver) -> list[dict]:
     projects = []
-    page_no = 0
-    while True:
-        page_no += 1
-        print(f"\n[{PLATFORM_NAME}] 列表第 {page_no} 页")
+    page_no = 1
+    reached_early_date = False
+    while not reached_early_date:
+        current_url = INQUIRY_URL if page_no == 1 else f"{INQUIRY_URL}?Paging={page_no}"
+        print(f"\n[{PLATFORM_NAME}] 正在处理第 {page_no} 页")
+        driver.get(current_url)
         wait_ready(driver)
-        driver.execute_script("window.scrollTo(0, document.body.scrollHeight)")
-        time.sleep(1)
-        driver.execute_script("window.scrollTo(0, 0)")
-        time.sleep(0.5)
+        time.sleep(2)
 
-        page_projects = collect_links_with_dates(driver, driver.current_url)
-        page_projects.extend(collect_projects_from_body(driver, driver.current_url))
-        valid_dates = []
-        for project in page_projects:
-            publish_time = normalize_date(project.get("publish_time", ""))
-            if publish_time:
-                valid_dates.append(publish_time)
-            if not publish_time or not date_in_range(publish_time, CURRENT_DATE_FILTER):
+        news_items = driver.find_elements(By.CSS_SELECTOR, ".news-list li")
+        if not news_items:
+            break
+
+        page_links = []
+        stop_this_page = False
+        for item in news_items:
+            try:
+                link_elem = item.find_element(By.TAG_NAME, "a")
+                href = link_elem.get_attribute("href")
+                title = link_elem.text.strip()
+                date_elem = item.find_element(By.CSS_SELECTOR, ".date")
+                date_str = date_elem.text.strip()
+                item_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+                if item_date >= CURRENT_DATE_FILTER:
+                    page_links.append({
+                        "title": title,
+                        "publish_time": date_str,
+                        "href": href,
+                    })
+                    print(f"  [OK] 收录: {title[:50]}... ({date_str})")
+                else:
+                    print(f"  [SKIP] 跳过: {title[:50]}... ({date_str}) - 早于目标日期")
+                    stop_this_page = True
+                    reached_early_date = True
+                    break
+            except Exception:
                 continue
-            project["publish_time"] = publish_time
-            projects.append(project)
 
-        print(f"  本页候选 {len(page_projects)}，累计日期命中 {len(projects)}")
-        if valid_dates and min(valid_dates) < DATE_FILTER_TEXT:
-            print(f"  [OK] 已翻到 {DATE_FILTER_TEXT} 之前，停止翻页")
+        projects.extend(page_links)
+        print(f"第 {page_no} 页符合条件 {len(page_links)} 条，累计 {len(projects)} 条")
+
+        if stop_this_page:
             break
-        if not click_next_page(driver):
-            print("  [OK] 无下一页，停止翻页")
+        page_no += 1
+        if page_no > 50:
             break
+        time.sleep(1)
 
     return projects
 
 
 def extract_detail_with_attachments(driver, fallback_title: str = "") -> dict:
     detail = extract_platform5_detail(driver, fallback_title)
-    if not detail.get("materials"):
-        detail["materials"] = parse_excel_attachment_materials(driver)
+    attachment_materials = parse_excel_attachment_materials(driver)
+    if attachment_materials:
+        detail["materials"] = attachment_materials
+    elif not detail.get("materials"):
+        detail["materials"] = [{
+            "物资序号": "",
+            "包件号": "",
+            "材料名称": "",
+            "规格型号": "",
+            "单位": "",
+            "数量": "",
+            "时间要求": "",
+            "收货地址": "",
+            "备注": "未找到物资表格",
+        }]
     return detail
 
 
 def extract_platform5_detail(driver, fallback_title: str = "") -> dict:
     wait_ready(driver)
-    body_text = safe_text(driver.find_element(By.TAG_NAME, "body").text)
+    raw_body_text = driver.find_element(By.TAG_NAME, "body").text
+    body_text = safe_text(raw_body_text)
     project_name = fallback_title
     for selector in [".bigtitle", ".detail-content h3", "h1", "h2"]:
         try:
@@ -152,41 +162,27 @@ def extract_platform5_detail(driver, fallback_title: str = "") -> dict:
     except Exception:
         pass
 
-    deadline = ""
-    for pattern in [
-        r"报价单递交上传截止时间[：:]\s*(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}[日]?\s*\d{1,2}:\d{2})",
-        r"递交上传截止时间[：:]\s*(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}[日]?\s*\d{1,2}:\d{2})",
-        r"截止时间[：:]\s*(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}[日]?\s*\d{1,2}:\d{2})",
-    ]:
-        match = re.search(pattern, body_text)
-        if match:
-            deadline = match.group(1)
-            break
+    deadline = extract_platform5_deadline(raw_body_text)
 
     contact = ""
     organization = ""
-    substance_text = body_text
-    try:
-        substance_text = driver.find_element(By.CSS_SELECTOR, ".substance").text
-    except Exception:
-        pass
     for pattern in [
+        r"采购人[：:]\s*([^\n]+?)(?:\n|$)",
         r"采\s*购\s*人[：:]\s*([^\n]+)",
-        r"采购人[：:]\s*([^\n]+)",
         r"联系人[：:]\s*([^\n]+)",
     ]:
-        match = re.search(pattern, substance_text)
+        match = re.search(pattern, raw_body_text)
         if match:
-            contact = safe_text(match.group(1))
+            contact = clean_platform5_line_field(match.group(1))
             break
     for pattern in [
-        r"组织机构[：:]\s*([^\n]+)",
+        r"组织机构[：:]\s*([^\n]+?)(?:\n|$)",
         r"组织单位[：:]\s*([^\n]+)",
         r"采购组织机构[：:]\s*([^\n]+)",
     ]:
-        match = re.search(pattern, substance_text)
+        match = re.search(pattern, raw_body_text)
         if match:
-            organization = safe_text(match.group(1))
+            organization = clean_platform5_line_field(match.group(1))
             break
 
     materials = parse_platform5_html_tables(driver)
@@ -199,6 +195,58 @@ def extract_platform5_detail(driver, fallback_title: str = "") -> dict:
         "materials": materials,
         "body_text": body_text,
     }
+
+
+def extract_platform5_deadline(page_text: str) -> str:
+    """Match text98.py deadline extraction and output format."""
+    patterns = [
+        r"报价单递交上传截止时间[：:]\s*(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日\s*(\d{1,2})[：:](\d{2})",
+        r"报价单递交上传截止时间[：:]\s*(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})\s*日\s*(\d{1,2})[：:](\d{2})",
+        r"报价单递交上传截止时间[：:]\s*(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日\s*(\d{1,2})[：:](\d{2})",
+        r"报价单递交上传截止时间[：:]\s*(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s+(\d{1,2})[:：](\d{2})",
+        r"递交上传截止时间[：:]\s*(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日\s*(\d{1,2})[：:](\d{2})",
+        r"递交上传截止时间[：:]\s*(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日\s*(\d{1,2})[：:](\d{2})",
+        r"截止时间[：:]\s*(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日\s*(\d{1,2})[：:](\d{2})",
+        r"截止时间[：:]\s*(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日\s*(\d{1,2})[：:](\d{2})",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, page_text)
+        if match:
+            year = match.group(1)
+            month = match.group(2).zfill(2)
+            day = match.group(3).zfill(2)
+            hour = match.group(4).zfill(2)
+            minute = match.group(5)
+            return f"{year}年{month}月{day}日{hour}:{minute}"
+
+    date_patterns = [
+        r"报价单递交上传截止时间[：:]\s*(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日",
+        r"递交上传截止时间[：:]\s*(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日",
+        r"截止时间[：:]\s*(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日",
+    ]
+    for pattern in date_patterns:
+        match = re.search(pattern, page_text)
+        if match:
+            year = match.group(1)
+            month = match.group(2).zfill(2)
+            day = match.group(3).zfill(2)
+            return f"{year}年{month}月{day}日"
+    return ""
+
+
+def clean_platform5_line_field(value: str) -> str:
+    text = re.sub(r"\s+", " ", str(value or "").strip())
+    stop_words = [
+        "报价单递交上传截止时间", "递交上传截止时间", "截止时间",
+        "报价要求", "投标人资格要求", "询价文件", "附件", "网站介绍",
+        "联系方式", "交通指引", "版权声明", "隐私保护", "使用帮助", "网站导航",
+        "铁建汇采工程物资设备电商平台", "日期：", "日期:",
+    ]
+    for stop_word in stop_words:
+        index = text.find(stop_word)
+        if index > 0:
+            text = text[:index].strip()
+    return text
 
 
 def is_valid_platform5_project_name(text: str) -> bool:
@@ -237,7 +285,7 @@ def parse_legacy_table_element(table_element) -> list[dict]:
             if not cells:
                 continue
             row_dict = map_legacy_cells(headers, [cell.text.strip() for cell in cells])
-            if row_dict.get("材料名称") or row_dict.get("序号"):
+            if row_dict.get("材料名称") or row_dict.get("物资序号"):
                 rows_data.append(row_dict)
     except Exception as exc:
         print(f"    [WARN] 解析HTML表格失败: {exc}")
@@ -251,7 +299,7 @@ def map_legacy_cells(headers: list[str], values: list[str]) -> dict:
             continue
         col_name = headers[index] if index < len(headers) else f"列{index + 1}"
         if "序号" in col_name:
-            row_data["序号"] = cell_text
+            row_data["物资序号"] = cell_text
         elif "包件" in col_name:
             row_data["包件号"] = cell_text
         elif "材料" in col_name or "物资" in col_name or "名称" in col_name or "产品" in col_name:
@@ -268,7 +316,7 @@ def map_legacy_cells(headers: list[str], values: list[str]) -> dict:
             row_data["收货地址"] = cell_text
         elif "备注" in col_name:
             row_data["备注"] = cell_text
-    for field in ["序号", "包件号", "材料名称", "规格型号", "单位", "数量", "时间要求", "收货地址", "备注"]:
+    for field in ["物资序号", "包件号", "材料名称", "规格型号", "单位", "数量", "时间要求", "收货地址", "备注"]:
         row_data.setdefault(field, "")
     return row_data
 
@@ -276,6 +324,7 @@ def map_legacy_cells(headers: list[str], values: list[str]) -> dict:
 def parse_excel_attachment_materials(driver) -> list[dict]:
     attachment_urls = find_attachment_urls(driver)
     if not attachment_urls:
+        print("    [附件] 未发现可解析附件")
         return []
 
     DOWNLOAD_DIR.mkdir(exist_ok=True)
@@ -285,43 +334,63 @@ def parse_excel_attachment_materials(driver) -> list[dict]:
         path = download_attachment(url, cookies, index)
         if not path:
             continue
-        rows = parse_attachment_materials(path)
-        materials.extend(rows)
-        print(f"    [附件] {path.name} 提取物资表 {len(rows)} 行")
+        try:
+            rows = parse_attachment_materials(path)
+            materials.extend(rows)
+            print(f"    [附件] {path.name} 提取物资表 {len(rows)} 行")
+        finally:
+            try:
+                path.unlink(missing_ok=True)
+            except Exception:
+                pass
     return materials
 
 
 def find_attachment_urls(driver) -> list[str]:
     urls = []
     seen = set()
-    for anchor in driver.find_elements(By.TAG_NAME, "a"):
+    selector = "a[href*='.doc'], a[href*='.xlsx'], a[href*='.xls'], a[href*='ReadAttachFile'], a[href*='AttachID']"
+    for anchor in driver.find_elements(By.CSS_SELECTOR, selector):
         try:
             href = anchor.get_attribute("href") or ""
-            text = safe_text(anchor.text or anchor.get_attribute("title"))
             if not href:
                 continue
+            if not ("doc" in href or "xlsx" in href or "xls" in href or "ReadAttachFile" in href or "AttachID" in href):
+                continue
             candidate = urljoin(driver.current_url, href)
-            lower = candidate.lower()
-            is_supported = any(ext in lower for ext in [".doc", ".docx", ".xls", ".xlsx", "readattachfile", "attachid"])
-            is_quote = any(key in text for key in ["报价", "物资", "附件", "清单", "询价", "材料"])
-            if not is_supported or not is_quote or candidate in seen:
+            if candidate in seen:
                 continue
             seen.add(candidate)
             urls.append(candidate)
         except Exception:
             continue
+    print(f"    [附件] 发现 {len(urls)} 个候选附件")
     return urls
 
 
 def download_attachment(url: str, cookies: dict[str, str], index: int) -> Path | None:
     try:
-        response = requests.get(url, cookies=cookies, timeout=30, verify=False)
+        response = requests.get(
+            url,
+            cookies=cookies,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Referer": HOME_URL,
+            },
+            timeout=30,
+            verify=False,
+        )
         response.raise_for_status()
     except Exception as exc:
         print(f"    [WARN] 附件下载失败: {url} {exc}")
         return None
 
-    suffix = infer_attachment_suffix(url, response.headers.get("content-type", ""))
+    if is_html_response(response):
+        print(f"    [WARN] 附件返回HTML页面，跳过: {url}")
+        return None
+
+    filename_hint = filename_from_headers(response.headers.get("content-disposition", ""))
+    suffix = infer_attachment_suffix(url, response.headers.get("content-type", ""), response.content, filename_hint)
     filename = f"attachment_{int(time.time())}_{index}{suffix}"
     path = DOWNLOAD_DIR / filename
     with open(path, "wb") as file:
@@ -329,10 +398,28 @@ def download_attachment(url: str, cookies: dict[str, str], index: int) -> Path |
     return path
 
 
-def infer_attachment_suffix(url: str, content_type: str) -> str:
-    path = urlparse(url).path.lower()
+def filename_from_headers(content_disposition: str) -> str:
+    if not content_disposition:
+        return ""
+    match = re.search(r"filename\*=UTF-8''([^;]+)", content_disposition, re.I)
+    if match:
+        return unquote(match.group(1))
+    match = re.search(r'filename="?([^";]+)"?', content_disposition, re.I)
+    if match:
+        return unquote(match.group(1))
+    return ""
+
+
+def is_html_response(response) -> bool:
+    content_type = response.headers.get("content-type", "").lower()
+    sample = response.content[:300].lstrip().lower()
+    return "text/html" in content_type or sample.startswith((b"<!doctype html", b"<html"))
+
+
+def infer_attachment_suffix(url: str, content_type: str, content: bytes = b"", filename_hint: str = "") -> str:
+    path = (urlparse(url).path + " " + filename_hint).lower()
     for suffix in [".docx", ".doc", ".xlsx", ".xlsm", ".xls"]:
-        if path.endswith(suffix):
+        if suffix in path:
             return suffix
     lowered_type = content_type.lower()
     if "wordprocessingml" in lowered_type:
@@ -342,6 +429,10 @@ def infer_attachment_suffix(url: str, content_type: str) -> str:
     if "spreadsheetml" in lowered_type:
         return ".xlsx"
     if "ms-excel" in lowered_type:
+        return ".xls"
+    if content.startswith(b"PK\x03\x04"):
+        return ".xlsx"
+    if content.startswith(b"\xd0\xcf\x11\xe0"):
         return ".xls"
     return ".xlsx"
 
@@ -372,106 +463,276 @@ def parse_word_materials(path: Path) -> list[dict]:
         for row in table.rows[1:]:
             values = [cell.text.strip() for cell in row.cells]
             item = map_legacy_cells(headers, values)
-            if item.get("材料名称") or item.get("序号"):
+            if item.get("材料名称") or item.get("物资序号"):
                 materials.append(item)
     return materials
 
 
 def parse_excel_materials(path: Path) -> list[dict]:
-    if path.suffix.lower() == ".xls":
-        try:
-            import pandas as pd
-        except ImportError:
-            print("    [WARN] 未安装 pandas，跳过 xls 附件解析")
-            return []
-        materials = []
-        for sheet in pd.read_excel(path, sheet_name=None, header=None).values():
-            materials.extend(parse_table_values(sheet.fillna("").astype(str).values.tolist()))
-        return materials
+    return parse_text98_excel_table(path)
 
+
+def parse_text98_excel_table(path: Path) -> list[dict]:
+    """Match text98.py Excel parsing logic for platform 5 attachments."""
     try:
-        workbook = load_workbook(path, data_only=True, read_only=True)
-    except Exception as exc:
-        print(f"    [WARN] Excel 打开失败: {path.name} {exc}")
+        import pandas as pd
+    except ImportError:
+        print("    [WARN] 未安装 pandas，跳过Excel附件解析")
         return []
-    try:
-        materials = []
-        for sheet in workbook.worksheets:
-            values = [
-                [safe_text(cell) for cell in row]
-                for row in sheet.iter_rows(values_only=True)
-                if any(safe_text(cell) for cell in row)
-            ]
-            materials.extend(parse_table_values(values))
-        return materials
-    finally:
-        workbook.close()
 
-
-def parse_table_values(rows: list[list[str]]) -> list[dict]:
     materials = []
-    header_index = -1
-    headers: list[str] = []
-    for index, row in enumerate(rows[:30]):
-        row_text = "|".join(row)
-        if any(key in row_text for key in ["物资", "材料", "设备", "名称", "规格", "型号", "数量", "单位", "包件"]):
-            header_index = index
-            headers = row
-            break
-    if header_index < 0:
-        return materials
+    try:
+        df_raw = pd.read_excel(path, header=None, engine="openpyxl")
+        print(f"    Excel总行数: {len(df_raw)}")
 
-    for row in rows[header_index + 1:]:
-        values = [safe_text(value) for value in row]
-        if not looks_like_material_row(values):
-            continue
-        item = map_legacy_cells(headers, values)
-        if item.get("材料名称") or item.get("数量") or item.get("序号"):
-            materials.append(item)
-    return materials
+        header_row = None
+        for i in range(min(100, len(df_raw))):
+            row_values = [str(v) for v in df_raw.iloc[i].values if pd.notna(v)]
+            row_text = " ".join(row_values)
+            if ("序号" in row_text or "编号" in row_text) and ("产品名称" in row_text or "名称" in row_text):
+                header_row = i
+                print(f"    找到表头在第 {i + 1} 行")
+                break
 
+        if header_row is None:
+            for i in range(min(100, len(df_raw))):
+                row_values = [str(v) for v in df_raw.iloc[i].values if pd.notna(v)]
+                if "序号" in " ".join(row_values) or "编号" in " ".join(row_values):
+                    header_row = i
+                    print(f"    找到表头(序号/编号)在第 {i + 1} 行")
+                    break
 
-def looks_like_material_row(values: list[str]) -> bool:
-    if not values or not any(values):
-        return False
-    row_text = "|".join(values)
-    if any(key in row_text for key in ["合计", "备注", "说明", "报价人", "联系人", "联系电话"]):
-        return False
-    return bool(re.search(r"\d", row_text)) or len([value for value in values if value]) >= 3
+        if header_row is None:
+            for i in range(min(100, len(df_raw))):
+                row_values = [str(v) for v in df_raw.iloc[i].values if pd.notna(v)]
+                if "产品名称" in " ".join(row_values):
+                    header_row = i
+                    print(f"    找到表头(产品名称)在第 {i + 1} 行")
+                    break
 
+        if header_row is None:
+            for i in range(min(100, len(df_raw))):
+                row_values = [str(v) for v in df_raw.iloc[i].values if pd.notna(v)]
+                row_text = " ".join(row_values)
+                if "物资名称" in row_text or "材料名称" in row_text:
+                    header_row = i
+                    print(f"    找到表头(物资/材料名称)在第 {i + 1} 行")
+                    break
 
-def platform5_field_value(row: dict, *keys: str) -> str:
-    fields = row.get("material_fields") or {}
-    for key in keys:
-        value = safe_text(fields.get(key, ""))
-        if value:
-            return value
-    return ""
+        if header_row is None:
+            for i in range(min(100, len(df_raw))):
+                row_values = [str(v) for v in df_raw.iloc[i].values if pd.notna(v)]
+                row_text = " ".join(row_values)
+                if "规格" in row_text and "单位" in row_text:
+                    header_row = i
+                    print(f"    找到表头(规格/单位)在第 {i + 1} 行")
+                    break
 
+        if header_row is not None:
+            df = pd.read_excel(path, header=header_row, engine="openpyxl")
+            columns = [str(col).strip().replace("\n", "").strip() for col in df.columns]
+            print(f"    表头列名: {columns}")
+        else:
+            print("    ⚠ 未找到表头行，尝试跳过前5行")
+            df = None
+            columns = []
+            for skip_rows in range(1, 10):
+                try:
+                    candidate_df = pd.read_excel(path, header=0, skiprows=skip_rows, engine="openpyxl")
+                    candidate_columns = [str(col).strip() for col in candidate_df.columns]
+                    if any("序号" in col or "编号" in col or "产品名称" in col or "名称" in col for col in candidate_columns):
+                        df = candidate_df
+                        columns = candidate_columns
+                        print(f"    跳过{skip_rows}行后找到表头: {columns}")
+                        break
+                except Exception:
+                    continue
+            if df is None:
+                print("    使用默认方式读取")
+                df = pd.read_excel(path, header=0, engine="openpyxl")
+                columns = [str(col).strip().replace("\n", "").strip() for col in df.columns]
+                print(f"    使用第一行作为表头: {columns}")
 
-def attach_platform5_fields(rows: list[dict], project: dict, detail: dict) -> list[dict]:
-    for row in rows:
-        row["platform5_fields"] = {
-            "项目序号": row.get("project_seq", ""),
-            "项目名称": row.get("project_name", ""),
-            "开始时间": row.get("publish_time", ""),
-            "截止时间": row.get("deadline", ""),
-            "联系人": row.get("contact", ""),
-            "组织机构": detail.get("organization", "") or platform5_field_value(row, "组织机构", "采购组织机构", "组织单位"),
-            "物资序号": row.get("material_seq", ""),
-            "包件号": platform5_field_value(row, "包件号", "包件", "包号"),
-            "材料名称": platform5_field_value(row, "材料名称", "物资名称", "产品名称") or row.get("material_name", ""),
-            "规格型号": platform5_field_value(row, "规格型号", "型号规格", "规格", "型号") or row.get("spec", ""),
-            "单位": platform5_field_value(row, "单位", "计量单位") or row.get("unit", ""),
-            "数量": platform5_field_value(row, "数量", "拟定量", "需求数量") or row.get("quantity", ""),
-            "时间要求": platform5_field_value(row, "时间要求", "需求时间", "需用日期", "交货时间"),
-            "收货地址": platform5_field_value(row, "收货地址", "交货地点", "到货地点", "交货地址"),
-            "备注": platform5_field_value(row, "备注", "备注说明") or row.get("remark", ""),
-            "列表标题": project.get("title", ""),
-            "列表日期": project.get("publish_time", ""),
-            "详情页链接": project.get("href", ""),
+        col_mapping = {
+            "序号": None,
+            "产品名称": None,
+            "规格型号": None,
+            "单位": None,
+            "数量": None,
         }
+        for idx, col in enumerate(columns):
+            col_lower = col.lower().replace("\n", "")
+            if ("序号" in col_lower or "编号" in col_lower) and col_mapping["序号"] is None:
+                col_mapping["序号"] = idx
+                print(f"    找到序号/编号列: {col} (索引{idx})")
+            elif (
+                "产品名称" in col_lower
+                or "物资名称" in col_lower
+                or "材料名称" in col_lower
+                or ("名称" in col_lower and "产品" not in col_lower and "规格" not in col_lower and "项目" not in col_lower)
+            ):
+                if col_mapping["产品名称"] is None:
+                    col_mapping["产品名称"] = idx
+                    print(f"    找到产品名称列: {col} (索引{idx})")
+            elif "规格" in col_lower or "型号" in col_lower:
+                if col_mapping["规格型号"] is None:
+                    col_mapping["规格型号"] = idx
+                    print(f"    找到规格型号列: {col} (索引{idx})")
+            elif "单位" in col_lower:
+                if col_mapping["单位"] is None:
+                    col_mapping["单位"] = idx
+                    print(f"    找到单位列: {col} (索引{idx})")
+            elif "数量" in col_lower:
+                if col_mapping["数量"] is None:
+                    col_mapping["数量"] = idx
+                    print(f"    找到数量列: {col} (索引{idx})")
+
+        print(f"    列映射: {col_mapping}")
+
+        data_row_count = 0
+        for _, row in df.iterrows():
+            row_data = {
+                "物资序号": "",
+                "材料名称": "",
+                "规格型号": "",
+                "单位": "",
+                "数量": "",
+            }
+            if col_mapping["序号"] is not None:
+                try:
+                    value = row.iloc[col_mapping["序号"]]
+                    if pd.notna(value) and str(value).strip() and str(value) != "nan":
+                        row_data["物资序号"] = str(value).strip()
+                except Exception:
+                    pass
+            if col_mapping["产品名称"] is not None:
+                try:
+                    value = row.iloc[col_mapping["产品名称"]]
+                    if pd.notna(value) and str(value).strip() and str(value) != "nan":
+                        row_data["材料名称"] = str(value).strip()
+                except Exception:
+                    pass
+            if col_mapping["规格型号"] is not None:
+                try:
+                    value = row.iloc[col_mapping["规格型号"]]
+                    if pd.notna(value) and str(value).strip() and str(value) != "nan":
+                        row_data["规格型号"] = str(value).strip()
+                except Exception:
+                    pass
+            if col_mapping["单位"] is not None:
+                try:
+                    value = row.iloc[col_mapping["单位"]]
+                    if pd.notna(value) and str(value).strip() and str(value) != "nan":
+                        row_data["单位"] = str(value).strip()
+                except Exception:
+                    pass
+            if col_mapping["数量"] is not None:
+                try:
+                    value = row.iloc[col_mapping["数量"]]
+                    if pd.notna(value) and str(value).strip() and str(value) != "nan":
+                        numbers = re.findall(r"[\d.]+", str(value))
+                        row_data["数量"] = numbers[0] if numbers else str(value).strip()
+                except Exception:
+                    pass
+
+            if row_data["材料名称"]:
+                skip_keywords = ["产品名称", "物资名称", "材料名称", "名称", "规格型号", "单位", "数量"]
+                is_header_row = False
+                for keyword in skip_keywords:
+                    if row_data["材料名称"] == keyword:
+                        is_header_row = True
+                        break
+                if not is_header_row:
+                    materials.append(row_data)
+                    data_row_count += 1
+
+        print(f"    共处理 {data_row_count} 行数据")
+        print(f"    ✓ 解析出 {len(materials)} 条物资数据")
+        for i, material in enumerate(materials[:5]):
+            print(
+                f"      示例{i + 1}: 序号={material.get('物资序号', '')}, "
+                f"名称={material.get('材料名称', '')[:40]}, 数量={material.get('数量', '')}"
+            )
+        return materials
+    except Exception as exc:
+        print(f"    解析Excel文件时出错: {exc}")
+        return []
+
+
+def build_platform5_rows(project: dict, detail: dict, project_seq: int | str) -> list[dict]:
+    """Build rows with text98.py semantics instead of shared material filtering."""
+    rows = []
+    materials = detail.get("materials") or []
+    for material in materials:
+        material_fields = normalize_platform5_material_fields(material)
+        row = {
+            "project_seq": project_seq,
+            "material_seq": material_fields.get("物资序号", ""),
+            "platform_no": PLATFORM_NO,
+            "platform_name": PLATFORM_NAME,
+            "project_name": detail.get("project_name") or project.get("title", ""),
+            "publish_time": detail.get("publish_time", "") or project.get("publish_time", ""),
+            "deadline": detail.get("deadline", ""),
+            "contact_person": "",
+            "contact": detail.get("contact", ""),
+            "material_name": material_fields.get("材料名称", ""),
+            "spec": material_fields.get("规格型号", ""),
+            "quantity": material_fields.get("数量", ""),
+            "unit": material_fields.get("单位", ""),
+            "remark": material_fields.get("备注", ""),
+            "detail_url": project.get("href", ""),
+            "material_fields": material_fields,
+        }
+        row["platform5_fields"] = text98_platform5_fields(row, project, detail, material_fields)
+        rows.append(row)
     return rows
+
+
+def normalize_platform5_material_fields(material: dict) -> dict:
+    fields = {
+        "物资序号": "",
+        "包件号": "",
+        "材料名称": "",
+        "规格型号": "",
+        "单位": "",
+        "数量": "",
+        "时间要求": "",
+        "收货地址": "",
+        "备注": "",
+    }
+    if not isinstance(material, dict):
+        return fields
+    for key in fields:
+        value = safe_text(material.get(key, ""))
+        if value:
+            fields[key] = value
+    return fields
+
+
+def text98_platform5_fields(row: dict, project: dict, detail: dict, material_fields: dict) -> dict:
+    remark = material_fields.get("备注", "")
+    if "说明" in remark or "附件" in remark:
+        remark = ""
+    return {
+        "项目序号": row.get("project_seq", ""),
+        "项目名称": row.get("project_name", ""),
+        "开始时间": row.get("publish_time", ""),
+        "截止时间": row.get("deadline", ""),
+        "联系人": row.get("contact", ""),
+        "组织机构": detail.get("organization", ""),
+        "物资序号": material_fields.get("物资序号", ""),
+        "包件号": material_fields.get("包件号", ""),
+        "材料名称": material_fields.get("材料名称", ""),
+        "规格型号": material_fields.get("规格型号", ""),
+        "单位": material_fields.get("单位", ""),
+        "数量": material_fields.get("数量", ""),
+        "时间要求": material_fields.get("时间要求", ""),
+        "收货地址": material_fields.get("收货地址", ""),
+        "备注": remark,
+        "列表标题": project.get("title", ""),
+        "列表日期": project.get("publish_time", ""),
+        "详情页链接": project.get("href", ""),
+    }
 
 
 def scrape(start_date: str | None = None) -> list[dict]:
@@ -489,11 +750,7 @@ def scrape(start_date: str | None = None) -> list[dict]:
                 project["project_seq"] = str(index)
                 driver.get(project["href"])
                 detail = extract_detail_with_attachments(driver, project["title"])
-                if not has_confirmed_material_detail(detail):
-                    print("  [SKIP] 未提取到物资明细，跳过写入")
-                    continue
-                rows = build_rows(PLATFORM_NO, PLATFORM_NAME, project, detail, project_seq=index)
-                rows = attach_platform5_fields(rows, project, detail)
+                rows = build_platform5_rows(project, detail, index)
                 all_rows.extend(rows)
                 print(f"  [OK] 写入 {len(rows)} 行物资明细")
             except Exception as exc:

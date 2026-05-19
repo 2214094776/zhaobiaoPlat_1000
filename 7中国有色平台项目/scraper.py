@@ -160,7 +160,6 @@ def extract_detail(driver, fallback_title: str = "") -> dict:
         "body_text": body_text,
     }
 
-
 def parse_cnmc_html_material_tables(driver) -> list[dict]:
     """Parse detail-page material tables with CNMC-local dynamic headers."""
     materials = []
@@ -477,6 +476,10 @@ def extract_pdf_material_rows(pdf_path: Path) -> list[dict]:
                 tables = page.extract_tables() or []
                 for table_index, table in enumerate(tables, 1):
                     normalized = normalize_table(table)
+                    if is_non_material_cnmc_table(normalized):
+                        print(f"    [PDF] 第{page_no}页表格{table_index} 为资格/审查表，跳过")
+                        active_headers = None
+                        continue
                     header_index = find_material_header_index(normalized)
                     if header_index >= 0:
                         active_headers = [
@@ -524,6 +527,8 @@ def parse_cnmc_dynamic_table(
     fallback_headers: list[str] | None = None,
 ) -> list[dict]:
     if len(normalized) < 1:
+        return []
+    if is_non_material_cnmc_table(normalized):
         return []
     header_index = find_material_header_index(normalized)
     if header_index >= 0:
@@ -677,6 +682,8 @@ def find_material_header_index(rows: list[list[str]]) -> int:
 def looks_like_continuation_table(rows: list[list[str]], headers: list[str]) -> bool:
     if not rows or not headers:
         return False
+    if is_non_material_cnmc_table(rows):
+        return False
     if find_material_header_index(rows) >= 0:
         return False
     non_empty_rows = [row for row in rows if any(safe_text(cell) for cell in row)]
@@ -695,11 +702,35 @@ def looks_like_cnmc_material_row(values: list[str]) -> bool:
     if not values or not any(values):
         return False
     row_text = "".join(values)
-    if any(key in row_text for key in ["备注符合", "质量要求", "投标人", "招标人", "联系人"]):
+    if any(key in row_text for key in [
+        "备注符合", "质量要求", "投标人", "招标人", "联系人",
+        "资格性审查", "符合性审查", "审查内容", "审查标准", "一票否决",
+        "报价有效性", "采购文件要求", "交货期要求",
+    ]):
         return False
     if values[0] and re.fullmatch(r"\d{1,4}", values[0]):
         return True
     return len([value for value in values if value]) >= 3 and bool(re.search(r"\d", row_text))
+
+
+def is_non_material_cnmc_table(rows: list[list[str]]) -> bool:
+    table_text = "".join("".join(safe_text(cell) for cell in row) for row in rows[:8])
+    if not table_text:
+        return False
+    non_material_markers = [
+        "资格性审查", "符合性审查", "审查内容", "审查标准", "一票否决",
+        "报价有效性", "报价规定范围", "采购文件要求", "交货期要求",
+        "供应商资格要求", "投标人资格要求",
+    ]
+    material_markers = [
+        "品名", "物品名称", "设备名称", "物资名称", "材料名称", "货物名称",
+        "规格", "型号", "计量单位", "采购数量", "数量",
+    ]
+    if any(marker in table_text for marker in non_material_markers):
+        return True
+    has_review_columns = all(marker in table_text for marker in ["指标", "审查内容"])
+    has_material_columns = any(marker in table_text for marker in material_markers)
+    return has_review_columns and not has_material_columns
 
 
 def print_material_preview(source: str, materials: list[dict]) -> None:
